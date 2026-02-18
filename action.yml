@@ -1,0 +1,241 @@
+name: 'Directus Schema Check'
+description: 'Validates that Directus schema matches the latest snapshot'
+author: 'Yoannis Jamar/Rádio Paranóia'
+
+branding:
+  icon: 'database'
+  color: 'purple'
+
+inputs:
+  directus-url:
+    description: 'Directus instance URL'
+    required: false
+    default: 'http://localhost:8055'
+  
+  compose-file:
+    description: 'Path to docker-compose.yml file'
+    required: false
+    default: 'directus/docker-compose.yml'
+  
+  snapshots-dir:
+    description: 'Directory containing schema snapshots'
+    required: false
+    default: 'snapshots'
+  
+  directus-key:
+    description: 'Directus KEY secret'
+    required: true
+  
+  directus-secret:
+    description: 'Directus SECRET secret'
+    required: true
+  
+  startup-timeout:
+    description: 'Seconds to wait for Directus to start'
+    required: false
+    default: '60'
+  
+  fail-on-diff:
+    description: 'Whether to fail the action if schema differences are found'
+    required: false
+    default: 'true'
+  
+  db-client:
+    description: 'Database client (postgres, mysql, sqlite, etc.)'
+    required: false
+    default: 'postgres'
+  
+  db-host:
+    description: 'Database host'
+    required: false
+    default: 'postgres'
+  
+  db-port:
+    description: 'Database port'
+    required: false
+    default: '5432'
+  
+  db-database:
+    description: 'Database name'
+    required: false
+    default: 'directus'
+  
+  db-user:
+    description: 'Database user'
+    required: false
+    default: 'directus'
+  
+  db-password:
+    description: 'Database password'
+    required: false
+    default: 'directus'
+
+outputs:
+  status:
+    description: 'Validation status: current, outdated, error, or no-snapshots'
+    value: ${{ steps.verify.outputs.status }}
+  
+  has-diff:
+    description: 'Whether schema differences were found (true/false)'
+    value: ${{ steps.verify.outputs.has-diff }}
+  
+  diff-output:
+    description: 'The schema diff output (if differences found)'
+    value: ${{ steps.verify.outputs.diff }}
+  
+  snapshot-file:
+    description: 'Path to the latest snapshot file used for comparison'
+    value: ${{ steps.check-snapshots.outputs.latest }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Check if snapshots exist
+      id: check-snapshots
+      shell: bash
+      run: |
+        echo "::group::Checking for snapshots"
+        
+        if [ ! -d "${{ inputs.snapshots-dir }}" ]; then
+          echo "exists=false" >> $GITHUB_OUTPUT
+          echo "::warning::Snapshots directory '${{ inputs.snapshots-dir }}' does not exist"
+          echo "::endgroup::"
+          exit 0
+        fi
+        
+        SNAPSHOT_FILES=$(ls -1 ${{ inputs.snapshots-dir }}/*.yaml 2>/dev/null || true)
+        
+        if [ -z "$SNAPSHOT_FILES" ]; then
+          echo "exists=false" >> $GITHUB_OUTPUT
+          echo "::warning::No snapshot files found in '${{ inputs.snapshots-dir }}'"
+        else
+          echo "exists=true" >> $GITHUB_OUTPUT
+          LATEST=$(ls -t ${{ inputs.snapshots-dir }}/*.yaml | head -1)
+          echo "latest=$LATEST" >> $GITHUB_OUTPUT
+          echo "::notice::Found latest snapshot: $(basename $LATEST)"
+        fi
+        
+        echo "::endgroup::"
+    
+    - name: Start Directus
+      if: steps.check-snapshots.outputs.exists == 'true'
+      shell: bash
+      run: |
+        echo "::group::Starting Directus"
+        
+        COMPOSE_DIR=$(dirname ${{ inputs.compose-file }})
+        COMPOSE_FILE=$(basename ${{ inputs.compose-file }})
+        
+        if [ ! -f "${{ inputs.compose-file }}" ]; then
+          echo "::error::Docker Compose file not found: ${{ inputs.compose-file }}"
+          exit 1
+        fi
+        
+        cd "$COMPOSE_DIR"
+        
+        # Create .env file for Directus
+        cat > .env << EOF
+        KEY=${{ inputs.directus-key }}
+        SECRET=${{ inputs.directus-secret }}
+        ADMIN_EMAIL=admin@example.com
+        ADMIN_PASSWORD=TestPassword123!
+        DB_CLIENT=${{ inputs.db-client }}
+        DB_HOST=${{ inputs.db-host }}
+        DB_PORT=${{ inputs.db-port }}
+        DB_DATABASE=${{ inputs.db-database }}
+        DB_USER=${{ inputs.db-user }}
+        DB_PASSWORD=${{ inputs.db-password }}
+        EOF
+        
+        echo "Starting Docker Compose services..."
+        docker-compose -f "$COMPOSE_FILE" up -d
+        
+        # Return to original directory
+        cd - > /dev/null
+        
+        # Wait for Directus to be healthy
+        echo "Waiting for Directus to be ready at ${{ inputs.directus-url }}..."
+        ELAPSED=0
+        TIMEOUT=${{ inputs.startup-timeout }}
+        
+        while [ $ELAPSED -lt $TIMEOUT ]; do
+          if curl -sf ${{ inputs.directus-url }}/server/health > /dev/null 2>&1; then
+            echo "::notice::✅ Directus is ready (took ${ELAPSED}s)"
+            echo "::endgroup::"
+            exit 0
+          fi
+          
+          echo -n "."
+          sleep 2
+          ELAPSED=$((ELAPSED + 2))
+        done
+        
+        echo ""
+        echo "::error::Directus failed to start within ${TIMEOUT} seconds"
+        echo "::group::Docker Compose Logs"
+        docker-compose -f "${{ inputs.compose-file }}" logs
+        echo "::endgroup::"
+        exit 1
+    
+    - name: Verify schema matches snapshot
+      if: steps.check-snapshots.outputs.exists == 'true'
+      id: verify
+      shell: bash
+      run: |
+        echo "::group::Verifying schema"
+        
+        LATEST_SNAPSHOT="${{ steps.check-snapshots.outputs.latest }}"
+        
+        echo "Comparing current schema against: $(basename $LATEST_SNAPSHOT)"
+        
+        # Run schema diff
+        set +e
+        DIFF_OUTPUT=$(npx directus schema diff "$LATEST_SNAPSHOT" 2>&1)
+        DIFF_EXIT_CODE=$?
+        set -e
+        
+        if [ $DIFF_EXIT_CODE -ne 0 ]; then
+          # Command failed - this is an error
+          echo "status=error" >> $GITHUB_OUTPUT
+          echo "has-diff=false" >> $GITHUB_OUTPUT
+          echo "::error::Schema diff command failed"
+          echo "::error::$DIFF_OUTPUT"
+          echo "::endgroup::"
+          exit 1
+        fi
+        
+        # Command succeeded - check for differences
+        if [ -n "$DIFF_OUTPUT" ] && [ "$DIFF_OUTPUT" != "No differences found" ]; then
+          echo "status=outdated" >> $GITHUB_OUTPUT
+          echo "has-diff=true" >> $GITHUB_OUTPUT
+          echo "diff<<EOF" >> $GITHUB_OUTPUT
+          echo "$DIFF_OUTPUT" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+          
+          echo "::error::Schema differences detected!"
+          echo ""
+          echo "$DIFF_OUTPUT"
+          echo ""
+          
+          if [ "${{ inputs.fail-on-diff }}" = "true" ]; then
+            echo "::error::Schema snapshot is outdated. Please run: npm run snapshot && git add snapshots/ && git commit"
+            echo "::endgroup::"
+            exit 1
+          else
+            echo "::warning::Schema differences found but fail-on-diff is set to false"
+          fi
+        else
+          echo "status=current" >> $GITHUB_OUTPUT
+          echo "has-diff=false" >> $GITHUB_OUTPUT
+          echo "::notice::✅ Schema matches snapshot - no differences found"
+        fi
+        
+        echo "::endgroup::"
+    
+    - name: Skip notification
+      if: steps.check-snapshots.outputs.exists == 'false'
+      shell: bash
+      run: |
+        echo "::notice::No snapshots found - skipping schema validation"
+        echo "::notice::This is expected for initial project setup"
+        echo "::notice::Create your first snapshot with: npx directus schema snapshot ./snapshots/initial.yaml"

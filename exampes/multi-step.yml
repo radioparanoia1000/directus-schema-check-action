@@ -1,0 +1,45 @@
+name: Directus Schema Check (Multi-Step Validation Pipeline)
+
+on:
+  pull_request:
+    branches: [main]
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+      
+      - name: Install dependencies
+        run: npm ci
+      
+      # Schema check as part of larger workflow
+      - name: Check Directus schema
+        id: schema-check
+        uses: radioparanoia1000/directus-schema-check-action@v1
+        with:
+          directus-key: ${{ secrets.DIRECTUS_KEY }}
+          directus-secret: ${{ secrets.DIRECTUS_SECRET }}
+      
+      # Additional checks in same job
+      - name: Run linter
+        run: npm run lint
+      
+      - name: Run tests
+        run: npm test
+      
+      - name: Build project
+        run: npm run build
+      
+      # Use outputs from schema check
+      - name: Report schema status
+        run: |
+          echo "Schema Status: ${{ steps.schema-check.outputs.status }}"
+          echo "Has Differences: ${{ steps.schema-check.outputs.has-diff }}"

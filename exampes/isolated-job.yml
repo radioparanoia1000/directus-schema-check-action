@@ -1,0 +1,42 @@
+name: DirectusSchema Validation (Isolated)
+
+on:
+  pull_request:
+    branches: [main]
+
+jobs:
+  # Schema check in its own isolated job
+  schema-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+      
+      - run: npm ci
+      
+      - name: Validate schema
+        uses: radioparanoia1000/directus-schema-check-action@v1
+        with:
+          directus-key: ${{ secrets.DIRECTUS_KEY }}
+          directus-secret: ${{ secrets.DIRECTUS_SECRET }}
+  
+  # Linting runs in parallel
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: npm ci
+      - run: npm run lint
+  
+  # Deployment waits for both
+  deploy:
+    needs: [schema-check, lint]
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy application
+        run: echo "Deploying..."
